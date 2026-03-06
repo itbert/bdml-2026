@@ -12,10 +12,11 @@ from scipy import sparse
 from sklearn.feature_extraction.text import CountVectorizer
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics import accuracy_score, f1_score
-from sklearn.model_selection import ShuffleSplit
-from sklearn.linear_model import SGDClassifier
-from sklearn.linear_model import PassiveAggressiveClassifier
 from sklearn.svm import LinearSVC
+
+from dense_encoder import build_dense_centroids
+from dense_encoder import build_pruned_dense_artifact
+from dense_encoder import encode_texts_with_artifact
 
 TEXT_COLUMNS = [
     "vendor_name",
@@ -74,29 +75,7 @@ TITLE_CHAR_VECTORIZER_PARAMS = {
     "max_features": 100_000,
     "dtype": np.float32,
 }
-DEPARTMENT_MODEL_PARAMS = {
-    "class_weight": "balanced",
-    "C": 0.4,
-    "random_state": 42,
-}
-DEPARTMENT_MODEL_TYPE = "linearsvc"  # "linearsvc" | "sgd" | "pa"
-DEPARTMENT_SGD_PARAMS = {
-    "loss": "hinge",
-    "alpha": 1e-5,
-    "penalty": "l2",
-    "class_weight": "balanced",
-    "max_iter": 2000,
-    "tol": 1e-3,
-    "random_state": 42,
-}
-DEPARTMENT_PA_PARAMS = {
-    "C": 0.5,
-    "loss": "hinge",
-    "class_weight": "balanced",
-    "max_iter": 1000,
-    "tol": 1e-3,
-    "random_state": 42,
-}
+USE_TITLE_VIEW = False
 BATCH_SIZE = 256
 MAIN_CHAR_BLOCK_WEIGHT = 1.0
 TITLE_CHAR_BLOCK_WEIGHT = 1.0
@@ -118,6 +97,30 @@ TITLE_BONUS_WEIGHT = 0.2
 DEPARTMENT_SYNC_SCORE_GAP_THRESHOLD = 0.5
 DEPARTMENT_SCORE_BONUS_WEIGHT_FOR_CATEGORY = 0.0
 CATEGORY_CENTROID_DEPT_SHRINK_ALPHA = 0.0
+_DENSE_LOCAL_SNAPSHOT = (
+    Path.home()
+    / ".cache/huggingface/hub/models--intfloat--multilingual-e5-small/snapshots/"
+    / "c007d7ef6fd86656326059b28395a7a03a7c5846"
+)
+DENSE_BACKBONE_PATH = (
+    str(_DENSE_LOCAL_SNAPSHOT)
+    if _DENSE_LOCAL_SNAPSHOT.exists()
+    else "intfloat/multilingual-e5-small"
+)
+DENSE_NUM_HIDDEN_LAYERS = 3
+DENSE_EXTRA_BASE_TOKEN_COUNT = 4096
+DENSE_QUERY_PREFIX = "query: "
+DENSE_PASSAGE_PREFIX = "passage: "
+DENSE_MAX_LENGTH = 96
+DENSE_BATCH_SIZE = 64
+DENSE_CATEGORY_SCORE_WEIGHT = 0.12
+DENSE_DEPARTMENT_SCORE_WEIGHT = 0.2
+DENSE_DESCRIPTION_MAX_CHARS = 0
+DEPARTMENT_MODEL_PARAMS = {
+    "class_weight": "balanced",
+    "C": 0.4,
+    "random_state": 42,
+}
 
 
 class BM25Vectorizer:
@@ -267,6 +270,32 @@ def build_title_texts(dataframe: pd.DataFrame) -> list[str]:
     return texts
 
 
+def build_dense_texts(dataframe: pd.DataFrame) -> list[str]:
+    texts: list[str] = []
+    rows = dataframe[TEXT_COLUMNS].itertuples(index=False, name=None)
+    for vendor_name, vendor_code, title, description, shop_category_name in rows:
+        parts = []
+        c_title = clean_text(title)
+        c_shopcat = clean_text(shop_category_name)
+        c_vendor = clean_text(vendor_name)
+        c_code = clean_text(vendor_code)
+        c_desc = clean_text(description)
+
+        if c_title:
+            parts.append(f"title: {c_title}")
+        if c_shopcat:
+            parts.append(f"shop category: {c_shopcat}")
+        if c_vendor:
+            parts.append(f"brand: {c_vendor}")
+        if c_code:
+            parts.append(f"code: {c_code}")
+        if DENSE_DESCRIPTION_MAX_CHARS and c_desc:
+            parts.append(f"description: {c_desc[:DENSE_DESCRIPTION_MAX_CHARS]}")
+
+        texts.append(". ".join(parts))
+    return texts
+
+
 def build_rule_keys(dataframe: pd.DataFrame, columns: tuple[str, ...]) -> np.ndarray:
     key_parts = [dataframe[column].map(clean_text) for column in columns]
     key = key_parts[0]
@@ -395,6 +424,10 @@ def transform_feature_blocks(
 def fit_title_feature_blocks(
     texts: list[str],
 ) -> tuple[object, object, sparse.csr_matrix]:
+    if not USE_TITLE_VIEW:
+        empty = sparse.csr_matrix((len(texts), 0), dtype=np.float32)
+        return None, None, empty
+
     if TITLE_USE_BM25:
         word_vectorizer = BM25Vectorizer(
             k1=BM25_K1,
@@ -432,6 +465,8 @@ def transform_title_feature_blocks(
     char_vectorizer: object,
     texts: list[str],
 ) -> sparse.csr_matrix:
+    if word_vectorizer is None or char_vectorizer is None:
+        return sparse.csr_matrix((len(texts), 0), dtype=np.float32)
     word_features = word_vectorizer.transform(texts)
     char_features = char_vectorizer.transform(texts)
     if TITLE_CHAR_BLOCK_WEIGHT != 1.0:
@@ -511,6 +546,50 @@ def build_department_centroids(
     return department_labels.astype(np.int64, copy=False), centroid_matrix, label_to_row
 
 
+def fit_dense_bundle(
+    dataframe: pd.DataFrame,
+    category_labels: np.ndarray,
+    department_labels: np.ndarray,
+) -> dict[str, object]:
+    dense_texts = build_dense_texts(dataframe)
+    passage_texts = [DENSE_PASSAGE_PREFIX + text for text in dense_texts]
+    dense_artifact = build_pruned_dense_artifact(
+        model_name_or_path=DENSE_BACKBONE_PATH,
+        train_passage_texts=passage_texts,
+        num_hidden_layers=DENSE_NUM_HIDDEN_LAYERS,
+        extra_base_token_count=DENSE_EXTRA_BASE_TOKEN_COUNT,
+    )
+
+    dense_embeddings = encode_texts_with_artifact(
+        dense_artifact,
+        dense_texts,
+        prefix=DENSE_PASSAGE_PREFIX,
+        max_length=DENSE_MAX_LENGTH,
+        batch_size=DENSE_BATCH_SIZE,
+    )
+
+    dense_category_labels, dense_category_centroids = build_dense_centroids(
+        dense_embeddings,
+        dataframe["category_id"].to_numpy(dtype=np.int32, copy=False),
+    )
+    if not np.array_equal(category_labels, dense_category_labels):
+        raise ValueError("Dense category labels are inconsistent with sparse labels")
+
+    dense_department_labels, dense_department_centroids = build_dense_centroids(
+        dense_embeddings,
+        dataframe["department_id"].to_numpy(dtype=np.int64, copy=False),
+    )
+    if not np.array_equal(department_labels, dense_department_labels):
+        raise ValueError("Dense department labels are inconsistent with sparse labels")
+
+    return {
+        "artifact": dense_artifact,
+        "category_centroids": dense_category_centroids.astype(np.float16, copy=False),
+        "department_centroids": dense_department_centroids.astype(np.float16, copy=False),
+        "department_labels": dense_department_labels.astype(np.int64, copy=False),
+    }
+
+
 def fit_bundle(dataframe: pd.DataFrame) -> dict[str, object]:
     texts = build_search_texts(dataframe)
     title_texts = build_title_texts(dataframe)
@@ -518,18 +597,12 @@ def fit_bundle(dataframe: pd.DataFrame) -> dict[str, object]:
     title_word_vectorizer, title_char_vectorizer, title_matrix = fit_title_feature_blocks(
         title_texts
     )
-
-    if DEPARTMENT_MODEL_TYPE == "linearsvc":
-        department_model = LinearSVC(**DEPARTMENT_MODEL_PARAMS)
-    elif DEPARTMENT_MODEL_TYPE == "sgd":
-        department_model = SGDClassifier(**DEPARTMENT_SGD_PARAMS)
-    elif DEPARTMENT_MODEL_TYPE == "pa":
-        department_model = PassiveAggressiveClassifier(**DEPARTMENT_PA_PARAMS)
-    else:
-        raise ValueError(f"Unknown DEPARTMENT_MODEL_TYPE={DEPARTMENT_MODEL_TYPE!r}")
+    department_model = LinearSVC(**DEPARTMENT_MODEL_PARAMS)
     department_model.fit(train_matrix, dataframe["department_id"])
 
     train_categories = dataframe["category_id"].to_numpy(dtype=np.int32)
+    train_departments = dataframe["department_id"].to_numpy(dtype=np.int64, copy=False)
+    department_labels = np.unique(train_departments).astype(np.int64, copy=False)
     category_department_map = (
         dataframe.drop_duplicates("category_id")
         .set_index("category_id")["department_id"]
@@ -563,24 +636,24 @@ def fit_bundle(dataframe: pd.DataFrame) -> dict[str, object]:
         alpha = float(CATEGORY_CENTROID_DEPT_SHRINK_ALPHA)
         if not (0.0 < alpha < 1.0):
             raise ValueError("CATEGORY_CENTROID_DEPT_SHRINK_ALPHA must be in (0, 1)")
-        dept_labels, dept_centroids, dept_to_row = build_department_centroids(
+        _, department_centroid_matrix, department_label_to_row = build_department_centroids(
             train_matrix,
-            dataframe["department_id"].to_numpy(dtype=np.int64, copy=False),
+            train_departments,
+        )
+        _, department_title_centroid_matrix, _ = build_department_centroids(
+            title_matrix,
+            train_departments,
         )
         dept_rows = np.array(
-            [dept_to_row[int(dept)] for dept in category_departments],
+            [department_label_to_row[int(dept)] for dept in category_departments],
             dtype=np.int32,
         )
-        dept_centroids_for_cat = dept_centroids[dept_rows]
+        dept_centroids_for_cat = department_centroid_matrix[dept_rows]
         category_centroid_matrix = category_centroid_matrix.multiply(
             np.float32(1.0 - alpha)
         ) + dept_centroids_for_cat.multiply(np.float32(alpha))
 
-        _, title_dept_centroids, _ = build_department_centroids(
-            title_matrix,
-            dataframe["department_id"].to_numpy(dtype=np.int64, copy=False),
-        )
-        title_dept_centroids_for_cat = title_dept_centroids[dept_rows]
+        title_dept_centroids_for_cat = department_title_centroid_matrix[dept_rows]
         category_title_centroid_matrix = category_title_centroid_matrix.multiply(
             np.float32(1.0 - alpha)
         ) + title_dept_centroids_for_cat.multiply(np.float32(alpha))
@@ -625,6 +698,17 @@ def fit_bundle(dataframe: pd.DataFrame) -> dict[str, object]:
             max_candidates=VENDOR_CODE_NORM_MAX_CANDIDATES,
         )
 
+    dense_bundle = fit_dense_bundle(
+        dataframe,
+        category_labels,
+        department_labels,
+    )
+    if not np.array_equal(
+        dense_bundle["department_labels"],
+        department_model.classes_.astype(np.int64, copy=False),
+    ):
+        raise ValueError("Dense department labels are inconsistent with department model")
+
     return {
         "word_vectorizer": word_vectorizer,
         "char_vectorizer": char_vectorizer,
@@ -641,18 +725,63 @@ def fit_bundle(dataframe: pd.DataFrame) -> dict[str, object]:
         "normalized_override_maps": normalized_override_maps,
         "vendor_code_norm_unique_map": vendor_code_norm_unique_map,
         "vendor_code_norm_candidates_map": vendor_code_norm_candidates_map,
+        "dense_bundle": dense_bundle,
     }
 
 
-def compute_similarity_scores(
+def compute_sparse_similarity_scores(
     query_matrix: sparse.csr_matrix,
     category_centroid_matrix: sparse.csr_matrix,
     query_title_matrix: sparse.csr_matrix,
     category_title_centroid_matrix: sparse.csr_matrix,
-) -> sparse.csr_matrix:
+) -> np.ndarray:
     scores = query_matrix @ category_centroid_matrix.T
     title_scores = query_title_matrix @ category_title_centroid_matrix.T
-    return scores + TITLE_BONUS_WEIGHT * title_scores
+    return np.asarray(
+        (scores + TITLE_BONUS_WEIGHT * title_scores).toarray(),
+        dtype=np.float32,
+    )
+
+
+def compute_dense_similarity_scores(
+    query_dense_embeddings: np.ndarray,
+    category_dense_centroids: np.ndarray,
+) -> np.ndarray:
+    query = np.ascontiguousarray(query_dense_embeddings, dtype=np.float32)
+    centroids = np.ascontiguousarray(category_dense_centroids, dtype=np.float32)
+    return np.einsum("id,jd->ij", query, centroids, optimize=True).astype(
+        np.float32,
+        copy=False,
+    )
+
+
+def compute_category_similarity_scores(
+    query_matrix: sparse.csr_matrix,
+    category_centroid_matrix: sparse.csr_matrix,
+    query_title_matrix: sparse.csr_matrix,
+    category_title_centroid_matrix: sparse.csr_matrix,
+    query_dense_embeddings: np.ndarray | None,
+    category_dense_centroids: np.ndarray | None,
+) -> np.ndarray:
+    scores = compute_sparse_similarity_scores(
+        query_matrix,
+        category_centroid_matrix,
+        query_title_matrix,
+        category_title_centroid_matrix,
+    )
+    if (
+        query_dense_embeddings is not None
+        and category_dense_centroids is not None
+        and DENSE_CATEGORY_SCORE_WEIGHT
+    ):
+        dense_scores = compute_dense_similarity_scores(
+            query_dense_embeddings,
+            category_dense_centroids,
+        )
+        scores += np.float32(DENSE_CATEGORY_SCORE_WEIGHT) * dense_scores.astype(
+            np.float32, copy=False
+        )
+    return scores
 
 
 def nearest_centroid_category_indices(
@@ -660,6 +789,8 @@ def nearest_centroid_category_indices(
     category_centroid_matrix: sparse.csr_matrix,
     query_title_matrix: sparse.csr_matrix,
     category_title_centroid_matrix: sparse.csr_matrix,
+    query_dense_embeddings: np.ndarray | None,
+    category_dense_centroids: np.ndarray | None,
     department_category_indices: dict[int, np.ndarray],
     top_departments: np.ndarray,
     top_department_scores: np.ndarray,
@@ -689,11 +820,19 @@ def nearest_centroid_category_indices(
         for start in range(0, len(query_indices), batch_size):
             stop = min(start + batch_size, len(query_indices))
             batch_query_indices = query_indices[start:stop]
-            scores = compute_similarity_scores(
+            dense_batch = None
+            if query_dense_embeddings is not None:
+                dense_batch = query_dense_embeddings[batch_query_indices]
+            dense_candidates = None
+            if category_dense_centroids is not None:
+                dense_candidates = category_dense_centroids[candidate_indices]
+            scores = compute_category_similarity_scores(
                 query_matrix[batch_query_indices],
                 candidate_matrix,
                 query_title_matrix[batch_query_indices],
                 candidate_title_matrix,
+                dense_batch,
+                dense_candidates,
             )
             best_local_indices = np.asarray(scores.argmax(axis=1)).ravel()
             predictions[batch_query_indices] = candidate_indices[best_local_indices]
@@ -710,11 +849,19 @@ def nearest_centroid_category_indices(
                 candidate_indices = all_indices
             candidate_matrix = category_centroid_matrix[candidate_indices]
             candidate_title_matrix = category_title_centroid_matrix[candidate_indices]
-            scores = compute_similarity_scores(
+            dense_query = None
+            if query_dense_embeddings is not None:
+                dense_query = query_dense_embeddings[query_index : query_index + 1]
+            dense_candidates = None
+            if category_dense_centroids is not None:
+                dense_candidates = category_dense_centroids[candidate_indices]
+            scores = compute_category_similarity_scores(
                 query_matrix[query_index : query_index + 1],
                 candidate_matrix,
                 query_title_matrix[query_index : query_index + 1],
                 candidate_title_matrix,
+                dense_query,
+                dense_candidates,
             )
             best_local_index = int(np.asarray(scores.argmax(axis=1)).ravel()[0])
             best_score = float(np.asarray(scores.max()).ravel()[0])
@@ -733,6 +880,7 @@ def nearest_centroid_category_indices(
 def should_sync_department_to_category(
     query_features: sparse.csr_matrix,
     query_title_features: sparse.csr_matrix,
+    query_dense_embeddings: np.ndarray | None,
     selected_category_index: int,
     top_department: int,
     model_bundle: dict[str, object],
@@ -744,7 +892,16 @@ def should_sync_department_to_category(
     if len(top_department_indices) == 0:
         return False
 
-    selected_scores = compute_similarity_scores(
+    dense_query = None
+    if query_dense_embeddings is not None:
+        dense_query = query_dense_embeddings
+
+    dense_category_centroids = (
+        model_bundle["dense_bundle"]["category_centroids"].astype(np.float32, copy=False)
+        if model_bundle.get("dense_bundle") is not None
+        else None
+    )
+    selected_scores = compute_category_similarity_scores(
         query_features,
         model_bundle["category_centroid_matrix"][
             selected_category_index : selected_category_index + 1
@@ -753,17 +910,25 @@ def should_sync_department_to_category(
         model_bundle["category_title_centroid_matrix"][
             selected_category_index : selected_category_index + 1
         ],
+        dense_query,
+        None
+        if dense_category_centroids is None
+        else dense_category_centroids[
+            selected_category_index : selected_category_index + 1
+        ],
     )
-    top_department_scores = compute_similarity_scores(
+    top_department_scores = compute_category_similarity_scores(
         query_features,
         model_bundle["category_centroid_matrix"][top_department_indices],
         query_title_features,
         model_bundle["category_title_centroid_matrix"][top_department_indices],
+        dense_query,
+        None
+        if dense_category_centroids is None
+        else dense_category_centroids[top_department_indices],
     )
-    selected_score = float(np.asarray(selected_scores.toarray()).ravel()[0])
-    best_top_department_score = float(
-        np.asarray(top_department_scores.max()).ravel()[0]
-    )
+    selected_score = float(np.asarray(selected_scores).ravel()[0])
+    best_top_department_score = float(np.asarray(top_department_scores.max()).ravel()[0])
     return (
         selected_score - best_top_department_score
     ) >= DEPARTMENT_SYNC_SCORE_GAP_THRESHOLD
@@ -851,16 +1016,35 @@ def apply_category_overrides(
 
 
 def get_department_candidates(
-    department_model: object,
+    department_model: LinearSVC,
     query_matrix: sparse.csr_matrix,
+    query_dense_embeddings: np.ndarray | None,
+    dense_department_labels: np.ndarray | None,
+    dense_department_centroids: np.ndarray | None,
     top_k: int = UNCERTAIN_TOP_DEPARTMENTS,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     decision_scores = department_model.decision_function(query_matrix)
     if decision_scores.ndim == 1:
-        # LinearSVC returns signed distance for binary classification.
-        # Positive side corresponds to classes_[1], negative to classes_[0].
-        scores_2d = np.vstack([-decision_scores, decision_scores]).T
-        decision_scores = scores_2d
+        decision_scores = np.vstack([-decision_scores, decision_scores]).T
+
+    if (
+        query_dense_embeddings is not None
+        and dense_department_centroids is not None
+        and dense_department_labels is not None
+        and DENSE_DEPARTMENT_SCORE_WEIGHT
+    ):
+        if not np.array_equal(
+            department_model.classes_.astype(np.int64, copy=False),
+            dense_department_labels.astype(np.int64, copy=False),
+        ):
+            raise ValueError("Dense department labels do not match department model classes")
+        dense_scores = compute_dense_similarity_scores(
+            query_dense_embeddings,
+            dense_department_centroids,
+        )
+        decision_scores = decision_scores + np.float32(
+            DENSE_DEPARTMENT_SCORE_WEIGHT
+        ) * dense_scores.astype(np.float32, copy=False)
 
     n_samples, n_classes = decision_scores.shape
     top_k = max(1, min(int(top_k), int(n_classes)))
@@ -887,6 +1071,7 @@ def predict_with_bundle(
 ) -> pd.DataFrame:
     texts = build_search_texts(dataframe)
     title_texts = build_title_texts(dataframe)
+    dense_texts = build_dense_texts(dataframe)
     query_matrix = transform_feature_blocks(
         model_bundle["word_vectorizer"],
         model_bundle["char_vectorizer"],
@@ -897,10 +1082,27 @@ def predict_with_bundle(
         model_bundle["title_char_vectorizer"],
         title_texts,
     )
+    dense_query_embeddings = encode_texts_with_artifact(
+        model_bundle["dense_bundle"]["artifact"],
+        dense_texts,
+        prefix=DENSE_QUERY_PREFIX,
+        max_length=DENSE_MAX_LENGTH,
+        batch_size=DENSE_BATCH_SIZE,
+    )
+    dense_category_centroids = model_bundle["dense_bundle"]["category_centroids"].astype(
+        np.float32,
+        copy=False,
+    )
+    dense_department_centroids = model_bundle["dense_bundle"][
+        "department_centroids"
+    ].astype(np.float32, copy=False)
 
     top_departments, top_department_scores, uncertain_mask = get_department_candidates(
         model_bundle["department_model"],
         query_matrix,
+        dense_query_embeddings,
+        model_bundle["dense_bundle"]["department_labels"],
+        dense_department_centroids,
     )
     department_predictions = top_departments[:, 0]
     base_category_indices = nearest_centroid_category_indices(
@@ -908,6 +1110,8 @@ def predict_with_bundle(
         model_bundle["category_centroid_matrix"],
         query_title_matrix,
         model_bundle["category_title_centroid_matrix"],
+        dense_query_embeddings,
+        dense_category_centroids,
         model_bundle["department_category_indices"],
         top_departments,
         top_department_scores,
@@ -947,18 +1151,18 @@ def predict_with_bundle(
                 cand_indices = np.searchsorted(category_labels, candidates).astype(
                     np.int32, copy=False
                 )
-                cand_scores = compute_similarity_scores(
+                cand_arr = compute_category_similarity_scores(
                     query_matrix[row_index : row_index + 1],
                     model_bundle["category_centroid_matrix"][cand_indices],
                     query_title_matrix[row_index : row_index + 1],
                     model_bundle["category_title_centroid_matrix"][cand_indices],
+                    dense_query_embeddings[row_index : row_index + 1],
+                    dense_category_centroids[cand_indices],
                 )
-                cand_arr = np.asarray(cand_scores.toarray()).ravel().astype(
-                    np.float32, copy=False
-                )
+                cand_arr = np.asarray(cand_arr).ravel().astype(np.float32, copy=False)
                 best_pos = int(cand_arr.argmax())
                 best_score = float(cand_arr[best_pos])
-                base_score_mat = compute_similarity_scores(
+                base_score_mat = compute_category_similarity_scores(
                     query_matrix[row_index : row_index + 1],
                     model_bundle["category_centroid_matrix"][
                         int(base_category_indices[row_index]) : int(base_category_indices[row_index]) + 1
@@ -967,8 +1171,12 @@ def predict_with_bundle(
                     model_bundle["category_title_centroid_matrix"][
                         int(base_category_indices[row_index]) : int(base_category_indices[row_index]) + 1
                     ],
+                    dense_query_embeddings[row_index : row_index + 1],
+                    dense_category_centroids[
+                        int(base_category_indices[row_index]) : int(base_category_indices[row_index]) + 1
+                    ],
                 )
-                base_score = float(np.asarray(base_score_mat.toarray()).ravel()[0])
+                base_score = float(np.asarray(base_score_mat).ravel()[0])
                 if (best_score - base_score) < float(VENDOR_CODE_NORM_MIN_GAIN):
                     continue
                 category_predictions[row_index] = int(category_labels[int(cand_indices[best_pos])])
@@ -985,6 +1193,7 @@ def predict_with_bundle(
         if should_sync_department_to_category(
             query_matrix[index : index + 1],
             query_title_matrix[index : index + 1],
+            dense_query_embeddings[index : index + 1],
             int(base_category_indices[index]),
             int(department_predictions[index]),
             model_bundle,
